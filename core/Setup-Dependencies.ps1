@@ -35,24 +35,40 @@ function Write-LogMessage {
 
 function Download-Fast {
     param([string]$Url, [string]$Destination)
-    
+
+    # Download into a temp file first and only replace the destination when the download
+    # is complete - an interrupted download must never leave a broken yt-dlp.exe behind.
+    $tmp = "$Destination.download"
+    Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+    $ok = $false
+
     # Check if curl.exe is available (fast and reliable)
     $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curl) {
         Write-LogMessage "Downloading with curl: $Url"
-        & $curl.Source -L "$Url" -o "$Destination" --retry 3 --silent --show-error
-        if ((Test-Path $Destination) -and (Get-Item $Destination).Length -gt 1000000) {
-            return $true
+        & $curl.Source -L "$Url" -o "$tmp" --retry 3 --silent --show-error --fail
+        $ok = ($LASTEXITCODE -eq 0) -and (Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 1000000)
+    }
+
+    if (-not $ok) {
+        # Fallback: .NET WebClient
+        Write-LogMessage "Downloading with .NET WebClient: $Url"
+        $webClient = New-Object System.Net.WebClient
+        $webClient.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        try {
+            $webClient.DownloadFile($Url, $tmp)
+            $ok = (Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 1000000)
+        } finally {
+            $webClient.Dispose()
         }
     }
 
-    # Fallback: .NET WebClient
-    Write-LogMessage "Downloading with .NET WebClient: $Url"
-    $webClient = New-Object System.Net.WebClient
-    $webClient.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-    $webClient.DownloadFile($Url, $Destination)
-    $webClient.Dispose()
-    return (Test-Path $Destination)
+    if (-not $ok) {
+        Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+        throw "Download failed or file too small: $Url"
+    }
+    Move-Item -Path $tmp -Destination $Destination -Force
+    return $true
 }
 
 # 1. yt-dlp.exe
@@ -103,6 +119,33 @@ if (-not (Test-Path $ffmpegPath) -or -not (Test-Path $ffprobePath)) {
     }
 } else {
     Write-LogMessage "FFmpeg is already present." "OK"
+}
+
+# 3. JavaScript runtime (deno) - yt-dlp needs one for full YouTube support.
+#    Skipped if deno or node.js is already installed on the system.
+$denoPath = Join-Path $BinDir "deno.exe"
+$hasJsRuntime = (Test-Path $denoPath) -or (Get-Command "deno.exe" -ErrorAction SilentlyContinue) -or (Get-Command "node.exe" -ErrorAction SilentlyContinue)
+if (-not $hasJsRuntime) {
+    Write-LogMessage "Downloading deno (JavaScript runtime for YouTube)..."
+    $denoZipUrl  = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+    $denoZip     = Join-Path $env:TEMP "deno-temp-$(Get-Random).zip"
+    $denoExtract = Join-Path $env:TEMP "deno-extract-$(Get-Random)"
+    try {
+        Download-Fast -Url $denoZipUrl -Destination $denoZip | Out-Null
+        Expand-Archive -Path $denoZip -DestinationPath $denoExtract -Force
+        $foundDeno = Get-ChildItem -Path $denoExtract -Recurse -Filter "deno.exe" | Select-Object -First 1
+        if ($foundDeno) {
+            Copy-Item -Path $foundDeno.FullName -Destination $denoPath -Force
+            Write-LogMessage "deno.exe copied." "OK"
+        }
+    } catch {
+        Write-LogMessage "Error setting up deno: $_" "ERROR"
+    } finally {
+        Remove-Item -Path $denoZip -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $denoExtract -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Write-LogMessage "JavaScript runtime is already present." "OK"
 }
 
 Write-LogMessage "Tools setup completed." "DONE"

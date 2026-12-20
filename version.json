@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0",
+  "version": "1.1.1",
   "name": "Media Downloader",
-  "releaseDate": "2026-09-17",
-  "changelog": "v1.1.0: Major Feature Update - Dedicated Video Settings Modal with ID3-Tag & Metadata Editor, Interactive Trimming Timeline with dual slider markers & automatic unedited file cleanup, Per-video YouTube SponsorBlock skipping toggle, Native Windows Win32 Clipboard Link Monitor (Auto-Paste), Quick Actions & Right-Click Context Menus, Download Speed Limiter, and Windows Toast & Tray Completion Notifications.",
+  "releaseDate": "2026-12-20",
+  "changelog": "v1.1.1: Bugfix Release - yt-dlp no longer re-downloaded on every start (safe daily self-update), single-word artist names and custom titles with special characters fixed, trim no longer deletes unrelated files, Download All skips finished items, error messages shown on failed items, memory leak fixed, playlist import fixed and cancellable, JavaScript runtime for YouTube (Node/deno), H.264 preferred for 1080p/720p, German/English subtitles, animated processing status with queue position.",
   "downloadUrl": "https://raw.githubusercontent.com/aowblacky/MediaDownloader/main/core/MediaDownloader.ps1"
 }

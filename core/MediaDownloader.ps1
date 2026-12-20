@@ -27,7 +27,7 @@ if ($consoleHwnd -ne [IntPtr]::Zero) {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 # Application Meta
-$AppVersion = "1.1.0"
+$AppVersion = "1.1.1"
 $AppTitle   = "Media Downloader"
 $GitHubRepo = "aowblacky/MediaDownloader"
 
@@ -106,6 +106,7 @@ function Save-AppSettings([string]$downloadPath = "", [int]$formatIdx = -1, [int
         }
         $jsonStr = $cfg | ConvertTo-Json -Depth 3
         [System.IO.File]::WriteAllText($ConfigFile, $jsonStr, [System.Text.Encoding]::UTF8)
+        $global:AutoClipEnabled = $targetClip
     } catch {}
 }
 
@@ -131,6 +132,26 @@ function Parse-DurationString([string]$str, [double]$fallbackMax = 0) {
         return ($h * 3600) + ($m * 60) + $s
     }
     return 0
+}
+
+# Escapes a literal text so yt-dlp's --parse-metadata uses it verbatim as the FROM value.
+# '%' -> '%%' (template escape), ':' -> '\:' (FROM/TO separator); the empty default
+# field suffix stops yt-dlp from treating single words (e.g. "Queen") as field names.
+function ConvertTo-YtdlpLiteral([string]$text) {
+    if ($null -eq $text) { return "" }
+    $t = $text -replace '[\r\n]+', ' '
+    $t = $t.Replace('%', '%%').Replace(':', '\:')
+    return $t + '%(__md_none|)s'
+}
+
+# Detects a JavaScript runtime for yt-dlp (required for full YouTube support).
+# Order: bin\deno.exe -> deno in PATH -> node in PATH. Returns "" if none is found.
+function Get-JsRuntimeArg {
+    $localDeno = Join-Path $BinDir "deno.exe"
+    if (Test-Path $localDeno) { return "deno:$localDeno" }
+    if (Get-Command "deno.exe" -ErrorAction SilentlyContinue) { return "deno" }
+    if (Get-Command "node.exe" -ErrorAction SilentlyContinue) { return "node" }
+    return ""
 }
 
 # ------------------------------------------------------------------------------
@@ -509,6 +530,7 @@ $ChkEmbedSubs.IsChecked        = [bool]$savedCfg.EmbedSubs
 $global:ItemsList   = [System.Collections.Generic.List[PSObject]]::new()
 $global:ItemUIMap   = @{}
 $global:ItemIdSeq   = 0
+$global:IsPromptingPlaylist = $false
 
 $global:EngineState = [hashtable]::Synchronized(@{
     IsDownloading    = $false
@@ -518,15 +540,45 @@ $global:EngineState = [hashtable]::Synchronized(@{
     CurrentItemPct   = 0
     CurrentItemSpeed = ""
     CurrentItemEta   = ""
-    CompletedItems   = [System.Collections.Generic.List[string]]::new()
-    FailedItems      = [System.Collections.Generic.List[string]]::new()
+    CurrentItemPhase = ""
+    CompletedItems   = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    FailedItems      = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    RunOkCount       = 0
+    RunFailCount     = 0
     ResultFileMap    = [hashtable]::Synchronized(@{})
     MetaResults      = [System.Collections.Concurrent.ConcurrentQueue[PSObject]]::new()
+    PlaylistQueue    = [System.Collections.Concurrent.ConcurrentQueue[PSObject]]::new()
+    PlaylistProcessId = 0
+    PlaylistFinished = $false
+    PlaylistCancel   = $false
+    PlaylistImporting = $false
+    PlaylistLastImportedCount = 0
+    ItemErrors       = [hashtable]::Synchronized(@{})
+    SkipIds          = [hashtable]::Synchronized(@{})
     Finished         = $false
     ResultDir        = ""
     Runspace         = $null
     Powershell       = $null
 })
+
+# JavaScript runtime for yt-dlp (YouTube needs one since yt-dlp 2025.11)
+$global:JsRuntimeArg = Get-JsRuntimeArg
+
+# Shared runspace pool for background metadata / playlist jobs (max 4 parallel yt-dlp
+# lookups instead of one new runspace per link) and a list of running jobs that the
+# main timer disposes once they are completed.
+$global:BgPool = [runspacefactory]::CreateRunspacePool(1, 4)
+$global:BgPool.Open()
+$global:BgJobs = [System.Collections.Generic.List[PSObject]]::new()
+
+function Start-BackgroundJob([scriptblock]$script, [object[]]$arguments) {
+    $ps = [powershell]::Create()
+    $ps.RunspacePool = $global:BgPool
+    $ps.AddScript($script) | Out-Null
+    foreach ($a in $arguments) { $ps.AddArgument($a) | Out-Null }
+    $handle = $ps.BeginInvoke()
+    $global:BgJobs.Add([PSCustomObject]@{ PS = $ps; Handle = $handle })
+}
 
 # ------------------------------------------------------------------------------
 # WINDOWS TOAST NOTIFICATION (Native WinRT & Balloon Fallback with Sound)
@@ -537,10 +589,6 @@ function Show-WindowsNotification([string]$title, [string]$message, [string]$fol
         if ($null -ne $cfg.NotificationsEnabled -and -not [bool]$cfg.NotificationsEnabled) {
             return
         }
-    } catch {}
-
-    try {
-        [System.Media.SystemSounds]::Asterisk.Play()
     } catch {}
 
     # 1. Native Windows 10 / 11 WinRT Action Center Toast
@@ -566,11 +614,15 @@ function Show-WindowsNotification([string]$title, [string]$message, [string]$fol
         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
         $xml.LoadXml($template)
         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("Media Downloader").Show($toast)
+        # Toasts need a registered AppUserModelID; an unregistered one like "Media Downloader"
+        # is silently dropped by Windows. Use the AppID of Windows PowerShell (always registered).
+        $psAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($psAppId).Show($toast)
         return
     } catch {}
 
     # 2. Tray Balloon Tip Fallback
+    try { [System.Media.SystemSounds]::Asterisk.Play() } catch {}
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
         $notify = New-Object System.Windows.Forms.NotifyIcon
@@ -595,12 +647,12 @@ function Show-WindowsNotification([string]$title, [string]$message, [string]$fol
         $cleanup = New-Object System.Windows.Threading.DispatcherTimer
         $cleanup.Interval = [TimeSpan]::FromSeconds(8)
         $cleanup.add_Tick({
-            $cleanup.Stop()
+            $this.Stop()
             try {
                 $notify.Visible = $false
                 $notify.Dispose()
             } catch {}
-        })
+        }.GetNewClosure())
         $cleanup.Start()
     } catch {}
 }
@@ -728,6 +780,251 @@ function Show-ProgramSettingsDialog {
 # ------------------------------------------------------------------------------
 # COMPREHENSIVE PER-VIDEO SETTINGS & TIMELINE TRIMMING MODAL DIALOG
 # ------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+# YOUTUBE PLAYLIST IMPORT PROMPT MODAL DIALOG
+# ------------------------------------------------------------------------------
+function Show-PlaylistPromptDialog($url, $playlistId, $videoId) {
+    $hasVideo = [bool]$videoId
+    $dlgState = @{ Result = "Cancel" }
+
+    $msgPrompt = if ($hasVideo) {
+        "This link contains both a video and a playlist.`nDo you want to import all videos from this playlist or only the single video?"
+    } else {
+        "This link points to a YouTube playlist.`nDo you want to import all videos from this playlist individually into the download queue?"
+    }
+
+    $videoBadgeXml = if ($hasVideo) {
+        @"
+<Border Background="#313244" CornerRadius="4" Padding="6,2">
+    <TextBlock Text="Video: $videoId" FontSize="11" Foreground="#A6E3A1"/>
+</Border>
+"@
+    } else { "" }
+
+    $singleBtnXml = if ($hasVideo) {
+        @"
+<Button x:Name="BtnSingleVideo" Content="&#x1F3AC; Only This Video" Height="34" Margin="0,0,10,0" Padding="14,0"
+        Background="#313244" Foreground="#CDD6F4" FontSize="12" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand">
+    <Button.Template>
+        <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="b" Property="Background" Value="#45475A"/>
+                    <Setter Property="Foreground" Value="#89B4FA"/>
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+    </Button.Template>
+</Button>
+"@
+    } else { "" }
+
+    $dialogXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="YouTube Playlist" Width="540" Height="280"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" WindowStyle="None"
+        AllowsTransparency="True" Background="Transparent"
+        FontFamily="Segoe UI, Segoe UI Emoji, Segoe UI Symbol">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#CDD6F4"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontFamily" Value="Segoe UI, Segoe UI Emoji, Segoe UI Symbol"/>
+        </Style>
+    </Window.Resources>
+    <Border Background="#1E1E2E" CornerRadius="12" BorderBrush="#45475A" BorderThickness="1.5">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="25" ShadowDepth="4" Direction="270" Color="#000000" Opacity="0.7"/>
+        </Border.Effect>
+        <Grid Margin="22">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- Header -->
+            <Grid Grid.Row="0" Margin="0,0,0,14">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="&#x1F4CB;" FontSize="20" Foreground="#89B4FA" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="YouTube Playlist Detected" FontSize="16" FontWeight="Bold" Foreground="#CDD6F4" VerticalAlignment="Center"/>
+                </StackPanel>
+                <Button x:Name="BtnCloseDlg" Content="&#x2715;" HorizontalAlignment="Right" VerticalAlignment="Center"
+                        Background="Transparent" Foreground="#6C7086" BorderThickness="0" FontSize="14" FontWeight="Bold" Cursor="Hand" Padding="4"/>
+            </Grid>
+
+            <!-- Body Message -->
+            <StackPanel Grid.Row="1">
+                <Border Background="#181825" CornerRadius="8" Padding="14,12" Margin="0,0,0,10" BorderBrush="#313244" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock Text="$msgPrompt" FontSize="12" Foreground="#CDD6F4" LineHeight="18" TextWrapping="Wrap"/>
+                        <WrapPanel Margin="0,10,0,0">
+                            <Border Background="#313244" CornerRadius="4" Padding="6,2" Margin="0,0,6,0">
+                                <TextBlock Text="Playlist: $playlistId" FontSize="11" Foreground="#89B4FA"/>
+                            </Border>
+                            $videoBadgeXml
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- Buttons -->
+            <Grid Grid.Row="2" Margin="0,6,0,0">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="BtnCancelDlg" Content="Cancel" Height="34" Margin="0,0,10,0" Padding="14,0" IsCancel="True"
+                            Background="#313244" Foreground="#BAC2DE" FontSize="12" FontWeight="SemiBold" BorderThickness="0" Cursor="Hand">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="#45475A"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    $singleBtnXml
+                    <Button x:Name="BtnWholePlaylist" Content="&#x1F4CB; Import Whole Playlist" Height="34" Padding="16,0" IsDefault="True"
+                            Background="#89B4FA" Foreground="#11111B" FontSize="12" FontWeight="Bold" BorderThickness="0" Cursor="Hand">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="#B4BEFE"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>
+"@
+
+    $sReader = New-Object System.IO.StringReader $dialogXaml
+    $xReader = [System.Xml.XmlReader]::Create($sReader)
+    $promptWin = [System.Windows.Markup.XamlReader]::Load($xReader)
+    if ($window -and $window.IsLoaded) {
+        $promptWin.Owner = $window
+    }
+
+    $promptWin.Add_MouseLeftButtonDown({
+        try { $promptWin.DragMove() } catch {}
+    })
+
+    $BtnCloseDlg      = $promptWin.FindName("BtnCloseDlg")
+    $BtnCancelDlg     = $promptWin.FindName("BtnCancelDlg")
+    $BtnSingleVideo   = $promptWin.FindName("BtnSingleVideo")
+    $BtnWholePlaylist = $promptWin.FindName("BtnWholePlaylist")
+
+    $BtnCloseDlg.Add_Click({
+        $dlgState.Result = "Cancel"
+        $promptWin.Close()
+    })
+    $BtnCancelDlg.Add_Click({
+        $dlgState.Result = "Cancel"
+        $promptWin.Close()
+    })
+    if ($BtnSingleVideo) {
+        $BtnSingleVideo.Add_Click({
+            $dlgState.Result = "Single"
+            $promptWin.Close()
+        })
+    }
+    $BtnWholePlaylist.Add_Click({
+        $dlgState.Result = "Playlist"
+        $promptWin.Close()
+    })
+
+    try {
+        $promptWin.Activate() | Out-Null
+        $promptWin.Focus() | Out-Null
+    } catch {}
+
+    $promptWin.ShowDialog() | Out-Null
+    return $dlgState.Result
+}
+
+# ------------------------------------------------------------------------------
+# ASYNCHRONOUS YOUTUBE PLAYLIST IMPORT ENGINE
+# ------------------------------------------------------------------------------
+function Import-YoutubePlaylistAsync([string]$playlistId, [string]$playlistUrl) {
+    if (-not (Test-Path $YtDlpExe)) {
+        [System.Windows.MessageBox]::Show("yt-dlp.exe was not found. Please check your installation.", "Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error)
+        return
+    }
+
+    $targetUrl = if ($playlistId) { "https://www.youtube.com/playlist?list=$playlistId" } else { $playlistUrl }
+
+    $TxtOverallStatus.Text = "Loading playlist ($playlistId)..."
+    $TxtFooter.Text        = "Fetching playlist entries..."
+    $global:EngineState.PlaylistCancel            = $false
+    $global:EngineState.PlaylistLastImportedCount = 0
+    $global:EngineState.PlaylistImporting         = $true
+    $global:EngineState.PlaylistFinished          = $false
+    if (-not $global:EngineState.IsDownloading) { $BtnCancel.IsEnabled = $true }
+
+    $importScript = {
+        param($url, $st, $exe, $jsArg)
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $jsPart = if ($jsArg) { "--js-runtimes `"$jsArg`" " } else { "" }
+        $psi.Arguments = "$jsPart--flat-playlist --dump-json --no-warnings `"$url`""
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        # stderr is NOT redirected: an unread redirected stderr pipe can fill up and deadlock yt-dlp
+        $psi.RedirectStandardError = $false
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.CreateNoWindow = $true
+
+        try {
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $st.PlaylistProcessId = $p.Id
+
+            while (-not $p.StandardOutput.EndOfStream) {
+                if ($st.PlaylistCancel) { break }
+                $line = $p.StandardOutput.ReadLine()
+                if ($line -and $line.Trim().StartsWith("{")) {
+                    try {
+                        $json = $line | ConvertFrom-Json
+                        $vid = if ($json.id) { [string]$json.id } elseif ($json.url -match '([a-zA-Z0-9_-]{11})') { $matches[1] } else { $null }
+                        $vTitle = if ($json.title) { [string]$json.title } else { "YouTube Video ($vid)" }
+                        if ($vid -and $vTitle -notmatch '^\[(?:Private|Deleted) video\]$') {
+                            $st.PlaylistQueue.Enqueue([PSCustomObject]@{
+                                Id          = $vid
+                                Title       = $vTitle
+                                DurationSec = if ($json.duration) { [double]$json.duration } else { 0 }
+                                Uploader    = if ($json.uploader) { $json.uploader } elseif ($json.channel) { $json.channel } else { "YouTube" }
+                            })
+                        }
+                    } catch {}
+                }
+            }
+
+            $p.WaitForExit()
+            $p.Dispose()
+        } catch {}
+
+        $st.PlaylistProcessId = 0
+        $st.PlaylistFinished  = $true
+    }
+
+    Start-BackgroundJob -script $importScript -arguments @($targetUrl, $global:EngineState, $YtDlpExe, $global:JsRuntimeArg)
+}
+
 function Show-VideoSettingsDialog($itemData, $uiRefs) {
     $videoXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -993,7 +1290,9 @@ function Show-VideoSettingsDialog($itemData, $uiRefs) {
     # Populate basic info
     $DlgTxtVideoTitle.Text = $itemData.Title
     $TxtEditTitle.Text     = $itemData.Title
-    $TxtEditArtist.Text    = if ($itemData.Artist) { $itemData.Artist } else { "Channel" }
+    $origTitle  = [string]$itemData.Title
+    $origArtist = if ($itemData.Artist) { [string]$itemData.Artist } elseif ($itemData.Uploader) { [string]$itemData.Uploader } else { "" }
+    $TxtEditArtist.Text    = $origArtist
     $ChkEditSponsor.IsChecked = [bool]$itemData.SponsorBlock
 
     if ($uiRefs.ImgThumb.Source) {
@@ -1140,13 +1439,17 @@ function Show-VideoSettingsDialog($itemData, $uiRefs) {
     $BtnSaveDialog.Add_Click({
         $newTitle  = $TxtEditTitle.Text.Trim()
         $newArtist = $TxtEditArtist.Text.Trim()
-        if ($newTitle) {
+        # Only mark title/artist as custom if the user actually changed them; otherwise
+        # the (possibly not yet loaded) placeholder title or the channel name would be
+        # forced into file name and tags.
+        if ($newTitle -and $newTitle -ne $origTitle) {
             $itemData.Title = $newTitle
             $itemData.CustomTitle = $true
             $uiRefs.TxtTitle.Text = $newTitle
         }
-        if ($newArtist) {
+        if ($newArtist -and $newArtist -ne $origArtist) {
             $itemData.Artist = $newArtist
+            $itemData.CustomArtist = $true
             $bullet = [char]0x2022
             $durStr = if ($itemData.Duration) { " $bullet $($itemData.Duration)" } else { "" }
             $uiRefs.TxtMeta.Text = "$newArtist$durStr"
@@ -1182,7 +1485,7 @@ function Show-VideoSettingsDialog($itemData, $uiRefs) {
 }
 
 # ------------------------------------------------------------------------------
-# DYNAMIC QUEUE CARD GENERATOR (Clean Design with ⚙ Settings Modal)
+# DYNAMIC QUEUE CARD GENERATOR (Clean Design with Settings Modal)
 # ------------------------------------------------------------------------------
 function Create-QueueCardUI {
     param($itemData)
@@ -1482,64 +1785,61 @@ function Create-QueueCardUI {
 function Fetch-ItemMetadataAsync($itemData) {
     if (-not (Test-Path $YtDlpExe)) { return }
 
-    $metaRs = [runspacefactory]::CreateRunspace()
-    $metaRs.Open()
-    $metaPs = [powershell]::Create()
-    $metaPs.Runspace = $metaRs
-
     $metaScript = {
-        param($it, $st, $exe)
+        param($itemId, $url, $fallbackTitle, $fallbackThumb, $st, $exe, $jsArg)
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exe
-        $psi.Arguments = "--no-warnings --no-playlist --dump-json `"$($it.Url)`""
+        $jsPart = if ($jsArg) { "--js-runtimes `"$jsArg`" " } else { "" }
+        $psi.Arguments = "$jsPart--no-warnings --no-playlist --dump-json `"$url`""
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $false
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $psi.CreateNoWindow = $true
 
         try {
             $p = [System.Diagnostics.Process]::Start($psi)
-            $raw = $p.StandardOutput.ReadToEnd()
-            $p.WaitForExit(9000)
+            $readTask = $p.StandardOutput.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) {
+                try { $p.Kill() } catch {}
+            }
+            $raw = $readTask.Result
 
             $jsonLine = ($raw -split "`r?`n" | Where-Object { $_.Trim().StartsWith("{") } | Select-Object -First 1)
             if ($jsonLine) {
                 $json = $jsonLine | ConvertFrom-Json
+                $isYoutube = ([string]$json.extractor_key) -eq "Youtube"
                 $st.MetaResults.Enqueue([PSCustomObject]@{
-                    Id          = $it.Id
-                    Title       = if ($json.title) { $json.title } else { $it.Title }
-                    Uploader    = if ($json.uploader) { $json.uploader } else { "Channel" }
+                    Id          = $itemId
+                    Title       = if ($json.title) { $json.title } else { $fallbackTitle }
+                    Uploader    = if ($json.uploader) { $json.uploader } elseif ($json.channel) { $json.channel } else { "" }
                     Duration    = if ($json.duration_string) { $json.duration_string } else { "" }
                     DurationSec = if ($json.duration) { [double]$json.duration } else { 0 }
-                    Thumbnail   = if ($json.thumbnail) { $json.thumbnail } else { $it.ThumbJpg }
-                    VidId       = if ($json.id) { $json.id } else { $it.YtId }
+                    Thumbnail   = if ($json.thumbnail) { $json.thumbnail } else { $fallbackThumb }
+                    # Only YouTube IDs map to img.youtube.com thumbnails
+                    VidId       = if ($isYoutube -and $json.id) { $json.id } else { $null }
                 })
             }
             $p.Dispose()
         } catch {}
     }
 
-    $metaPs.AddScript($metaScript).AddArgument($itemData).AddArgument($global:EngineState).AddArgument($YtDlpExe) | Out-Null
-    $async = $metaPs.BeginInvoke()
-
-    # Clean up runspace when done
-    $cleanTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $cleanTimer.Interval = [TimeSpan]::FromMilliseconds(500)
-    $cleanTimer.add_Tick({
-        if ($async.IsCompleted) {
-            $cleanTimer.Stop()
-            try { $metaPs.EndInvoke($async) } catch {}
-            $metaPs.Dispose()
-            $metaRs.Close()
-            $metaRs.Dispose()
-        }
-    })
-    $cleanTimer.Start()
+    # Pass plain values (not the live PSObject) into the background runspace
+    Start-BackgroundJob -script $metaScript -arguments @($itemData.Id, $itemData.Url, $itemData.Title, $itemData.ThumbJpg, $global:EngineState, $YtDlpExe, $global:JsRuntimeArg)
 }
 
-function Add-UrlToQueue([string]$url) {
-    $url = $url.Trim()
+function Add-UrlToQueue([string]$url, $preloadedMeta = $null, [bool]$skipPlaylistPrompt = $false) {
+    $url = $url.Trim().Trim('"', "'", '<', '>')
     if (-not $url) { return }
+
+    # Accept links without scheme (e.g. "youtu.be/xyz"), ignore anything that is not a link
+    if ($url -notmatch '^https?://') {
+        if ($url -match '^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+/') {
+            $url = "https://$url"
+        } else {
+            return
+        }
+    }
 
     # Deduplicate URL in queue
     foreach ($existing in $global:ItemsList) {
@@ -1548,11 +1848,45 @@ function Add-UrlToQueue([string]$url) {
         }
     }
 
+    # Check for YouTube playlist link
+    if (-not $skipPlaylistPrompt) {
+        # A playlist prompt is already open (e.g. clipboard monitor fired again): ignore this link
+        if ($global:IsPromptingPlaylist) { return }
+        $isYt = $url -match "(?:youtube\.com|youtu\.be)"
+        $hasPlaylist = $url -match "[?&]list=([a-zA-Z0-9_-]+)"
+        $playlistId = if ($hasPlaylist) { $matches[1] } else { $null }
+
+        $hasVideo = $url -match "(?:\?v=|\/embed\/|\.be\/|\/v\/|\/shorts\/|[?&]v=)([a-zA-Z0-9_-]{11})"
+        $videoId = if ($hasVideo) { $matches[1] } else { $null }
+
+        if ($isYt -and $playlistId) {
+            $global:IsPromptingPlaylist = $true
+            $choice = "Cancel"
+            try {
+                $choice = Show-PlaylistPromptDialog -url $url -playlistId $playlistId -videoId $videoId
+            } finally {
+                $global:IsPromptingPlaylist = $false
+            }
+
+            if ($choice -eq "Playlist") {
+                Import-YoutubePlaylistAsync -playlistId $playlistId -playlistUrl $url
+                return
+            } elseif ($choice -eq "Single" -and $videoId) {
+                Add-UrlToQueue -url "https://www.youtube.com/watch?v=$videoId" -skipPlaylistPrompt $true
+                return
+            } else {
+                return
+            }
+        }
+    }
+
     $global:ItemIdSeq++
     $itemId = "item_$($global:ItemIdSeq)"
 
     $ytId = $null
-    if ($url -match "(?:\?v=|\/embed\/|\.be\/|\/v\/|\/shorts\/)([a-zA-Z0-9_-]{11})") {
+    if ($preloadedMeta -and $preloadedMeta.Id) {
+        $ytId = $preloadedMeta.Id
+    } elseif ($url -match "(?:\?v=|\/embed\/|\.be\/|\/v\/|\/shorts\/|[?&]v=)([a-zA-Z0-9_-]{11})") {
         $ytId = $matches[1]
     }
 
@@ -1563,15 +1897,39 @@ function Add-UrlToQueue([string]$url) {
 
     $curCfg = Load-SavedSettings
 
+    $itemTitle = if ($preloadedMeta -and $preloadedMeta.Title) {
+        $preloadedMeta.Title
+    } elseif ($ytId) {
+        "YouTube Video ($ytId)"
+    } else {
+        $url
+    }
+
+    $itemArtist   = if ($preloadedMeta -and $preloadedMeta.Artist) { $preloadedMeta.Artist } else { "" }
+    $itemDurSec   = if ($preloadedMeta -and $preloadedMeta.DurationSec) { [double]$preloadedMeta.DurationSec } else { 0 }
+    $itemDuration = if ($preloadedMeta -and $preloadedMeta.Duration) { $preloadedMeta.Duration } else { "" }
+
+    $itemMeta = if ($itemArtist -and $itemDuration) {
+        "$itemArtist $([char]0x2022) Duration: $itemDuration"
+    } elseif ($itemArtist) {
+        $itemArtist
+    } elseif ($itemDuration) {
+        "Duration: $itemDuration"
+    } else {
+        "Loading metadata..."
+    }
+
     $itemData = [PSCustomObject]@{
         Id             = $itemId
         Url            = $url
         YtId           = $ytId
-        Title          = if ($ytId) { "YouTube Video ($ytId)" } else { $url }
+        Title          = $itemTitle
         Artist         = ""
-        Meta           = "Loading metadata..."
-        Duration       = ""
-        DurationSec    = 0
+        Uploader       = $itemArtist
+        CustomArtist   = $false
+        Meta           = $itemMeta
+        Duration       = $itemDuration
+        DurationSec    = $itemDurSec
         ThumbJpg       = $thumbJpg
         Status         = "In Queue"
         Progress       = 0
@@ -1593,7 +1951,9 @@ function Add-UrlToQueue([string]$url) {
     Update-QueueHeader
 
     # Launch Runspace metadata query
-    Fetch-ItemMetadataAsync $itemData
+    if (-not $preloadedMeta -or -not $preloadedMeta.Title) {
+        Fetch-ItemMetadataAsync $itemData
+    }
 }
 
 function Remove-QueueItem([string]$itemId) {
@@ -1603,6 +1963,9 @@ function Remove-QueueItem([string]$itemId) {
         [System.Windows.MessageBox]::Show("This video is currently being downloaded and cannot be removed.", "Notice", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
         return
     }
+
+    # Tell a running download queue to skip this item
+    $global:EngineState.SkipIds[$itemId] = $true
 
     if ($global:ItemUIMap.ContainsKey($itemId)) {
         $uiRefs = $global:ItemUIMap[$itemId]
@@ -1669,6 +2032,16 @@ function Set-UIBusyState([bool]$downloading, [string]$status = "") {
 $mainTimer = New-Object System.Windows.Threading.DispatcherTimer
 $mainTimer.Interval = [TimeSpan]::FromMilliseconds(50)
 $mainTimer.add_Tick({
+    # 0. Dispose finished background jobs (metadata lookups, playlist import)
+    for ($j = $global:BgJobs.Count - 1; $j -ge 0; $j--) {
+        $job = $global:BgJobs[$j]
+        if ($job.Handle.IsCompleted) {
+            try { $job.PS.EndInvoke($job.Handle) | Out-Null } catch {}
+            try { $job.PS.Dispose() } catch {}
+            $global:BgJobs.RemoveAt($j)
+        }
+    }
+
     # 1. Process Metadata Results
     $res = $null
     while ($global:EngineState.MetaResults.TryDequeue([ref]$res)) {
@@ -1681,8 +2054,8 @@ $mainTimer.add_Tick({
                     $itemMatch.Title = $res.Title
                     $ui.TxtTitle.Text = $res.Title
                 }
-                if ($res.Uploader -and -not $itemMatch.Artist) {
-                    $itemMatch.Artist = $res.Uploader
+                if ($res.Uploader) {
+                    $itemMatch.Uploader = $res.Uploader
                 }
                 $itemMatch.Duration = $res.Duration
                 $itemMatch.DurationSec = $res.DurationSec
@@ -1690,7 +2063,8 @@ $mainTimer.add_Tick({
 
             $bullet = [char]0x2022
             $durStr = if ($res.Duration) { " $bullet Duration: $($res.Duration)" } else { "" }
-            $ui.TxtMeta.Text  = "$($res.Uploader)$durStr"
+            $whoStr = if ($itemMatch -and $itemMatch.CustomArtist -and $itemMatch.Artist) { $itemMatch.Artist } else { $res.Uploader }
+            $ui.TxtMeta.Text  = "$whoStr$durStr"
 
             $thumbUrl = $res.Thumbnail
             if ($res.VidId) {
@@ -1709,6 +2083,47 @@ $mainTimer.add_Tick({
         }
     }
 
+    # 1b. Process Playlist Import Queue entries
+    $pEntry = $null
+    $pCount = 0
+    while ($pCount -lt 25 -and $global:EngineState.PlaylistQueue.TryDequeue([ref]$pEntry)) {
+        if ($pEntry -and $pEntry.Id) {
+            $cleanUrl = "https://www.youtube.com/watch?v=$($pEntry.Id)"
+            $durStr = if ($pEntry.DurationSec -gt 0) { Format-DurationSec $pEntry.DurationSec } else { "" }
+            $preMeta = [PSCustomObject]@{
+                Id          = $pEntry.Id
+                Title       = $pEntry.Title
+                Artist      = $pEntry.Uploader
+                DurationSec = $pEntry.DurationSec
+                Duration    = $durStr
+            }
+            Add-UrlToQueue -url $cleanUrl -preloadedMeta $preMeta -skipPlaylistPrompt $true
+            $global:EngineState.PlaylistLastImportedCount++
+            $pCount++
+        }
+    }
+
+    if ($global:EngineState.PlaylistImporting) {
+        $TxtOverallStatus.Text = "Importing playlist ($($global:ItemsList.Count) videos in queue)..."
+    }
+
+    if ($global:EngineState.PlaylistFinished -and $global:EngineState.PlaylistQueue.Count -eq 0) {
+        $wasImporting = $global:EngineState.PlaylistImporting
+        $global:EngineState.PlaylistFinished  = $false
+        $global:EngineState.PlaylistImporting = $false
+        if (-not $wasImporting) {
+            # import was cancelled - keep the "cancelled" status text
+        } elseif ($global:EngineState.PlaylistLastImportedCount -eq 0) {
+            $TxtOverallStatus.Text = "No videos found in playlist."
+            [System.Windows.MessageBox]::Show("Could not retrieve any videos from this playlist.`n`nThe playlist may be private, deleted, or require login.", "Notice", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
+        } else {
+            $TxtOverallStatus.Text = "Playlist imported ($($global:ItemsList.Count) videos in queue)"
+            $bullet = [char]0x2022
+            $TxtFooter.Text        = "Media Downloader $bullet Ready"
+        }
+        if (-not $global:EngineState.IsDownloading) { $BtnCancel.IsEnabled = $false }
+    }
+
     # 2. Update Active Item Progress
     if ($global:EngineState.IsDownloading -and $global:EngineState.ActiveItemId) {
         $activeId = $global:EngineState.ActiveItemId
@@ -1723,7 +2138,43 @@ $mainTimer.add_Tick({
             $bullet = [char]0x2022
             $detailStr = if ($speed) { " $bullet $speed" } else { "" }
             $etaStr    = if ($eta) { " (ETA $eta)" } else { "" }
-            $ui.TxtStatus.Text = "Downloading: $([math]::Round($pct))%$detailStr$etaStr"
+            $phase = $global:EngineState.CurrentItemPhase
+            # Animated dots (".", "..", "...") so the user sees the tool is still working,
+            # e.g. while ffmpeg merges/converts after the download reached 100 %.
+            $dotCount = [int](([Environment]::TickCount -band 0x7FFFFFFF) / 400) % 4
+            $dots = "." * $dotCount
+            $phaseLabel = ""
+            if ($phase) {
+                $phaseLabel = switch ($phase) {
+                    "Merger"         { "Merging video + audio" }
+                    "ExtractAudio"   { "Converting audio" }
+                    "EmbedThumbnail" { "Embedding thumbnail" }
+                    "Metadata"       { "Writing tags" }
+                    "EmbedSubtitle"  { "Embedding subtitles" }
+                    "SponsorBlock"   { "Checking SponsorBlock" }
+                    "ModifyChapters" { "Removing segments" }
+                    "VideoConvertor" { "Converting video" }
+                    default          { "Processing" }
+                }
+            } elseif ($pct -ge 100) {
+                $phaseLabel = "Processing"
+            }
+            $ui.TxtStatus.Text = if ($phaseLabel) { "$phaseLabel$dots" } elseif ($pct -le 0) { "Starting$dots" } else { "Downloading: $([math]::Round($pct))%$detailStr$etaStr" }
+
+            # Overall status line + footer: which item is running
+            if ($global:RunStatusCacheId -ne $activeId) {
+                $global:RunStatusCacheId = $activeId
+                $idx = [array]::IndexOf([string[]]@($global:RunItemIds), [string]$activeId) + 1
+                $actItem = @($global:ItemsList) | Where-Object { $_.Id -eq $activeId } | Select-Object -First 1
+                $global:RunStatusTitle = if ($actItem -and $actItem.Title) { [string]$actItem.Title } else { "" }
+                $global:RunStatusIndex = $idx
+            }
+            $total = @($global:RunItemIds).Count
+            $verb  = if ($phaseLabel) { $phaseLabel } else { "Downloading" }
+            $overall = "$verb $($global:RunStatusIndex) of $total$dots"
+            if ($TxtOverallStatus.Text -ne $overall) { $TxtOverallStatus.Text = $overall }
+            $footer = if ($global:RunStatusTitle) { "$($global:RunStatusIndex)/$total $bullet $($global:RunStatusTitle)" } else { "$($global:RunStatusIndex)/$total" }
+            if ($TxtFooter.Text -ne $footer) { $TxtFooter.Text = $footer }
 
             $ui.PillBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#F9E2AF")
             $ui.TxtBadge.Text = "Running"
@@ -1732,9 +2183,10 @@ $mainTimer.add_Tick({
     }
 
     # 3. Process Completed Items
-    while ($global:EngineState.CompletedItems.Count -gt 0) {
-        $cId = $global:EngineState.CompletedItems[0]
-        $global:EngineState.CompletedItems.RemoveAt(0)
+    $cId = $null
+    while ($global:EngineState.CompletedItems.TryDequeue([ref]$cId)) {
+        $doneItem = @($global:ItemsList) | Where-Object { $_.Id -eq $cId } | Select-Object -First 1
+        if ($doneItem) { $doneItem.Status = "Done" }
         if ($global:ItemUIMap.ContainsKey($cId)) {
             $ui = $global:ItemUIMap[$cId]
             $ui.ProgressBar.Value = 100
@@ -1758,13 +2210,21 @@ $mainTimer.add_Tick({
     }
 
     # 4. Process Failed Items
-    while ($global:EngineState.FailedItems.Count -gt 0) {
-        $fId = $global:EngineState.FailedItems[0]
-        $global:EngineState.FailedItems.RemoveAt(0)
+    $fId = $null
+    while ($global:EngineState.FailedItems.TryDequeue([ref]$fId)) {
+        $failItem = @($global:ItemsList) | Where-Object { $_.Id -eq $fId } | Select-Object -First 1
+        if ($failItem) { $failItem.Status = "Failed" }
         if ($global:ItemUIMap.ContainsKey($fId)) {
             $ui = $global:ItemUIMap[$fId]
             $crossIcon = [char]0x2716
-            $ui.TxtStatus.Text    = "$crossIcon Failed or cancelled"
+            $errMsg = if ($global:EngineState.ItemErrors.ContainsKey($fId)) { [string]$global:EngineState.ItemErrors[$fId] } else { "" }
+            if ($errMsg) {
+                $ui.TxtStatus.Text    = "$crossIcon $errMsg"
+                $ui.TxtStatus.ToolTip = $errMsg
+                $ui.TxtStatus.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+            } else {
+                $ui.TxtStatus.Text    = "$crossIcon Failed or cancelled"
+            }
             $ui.PillBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#F38BA8")
             $ui.TxtBadge.Text = "Error"
             $ui.TxtBadge.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#11111B")
@@ -1787,14 +2247,20 @@ $mainTimer.add_Tick({
             $global:EngineState.Runspace = $null
         }
 
-        $destDir = $global:EngineState.ResultDir
+        $destDir   = $global:EngineState.ResultDir
+        $okCount   = [int]$global:EngineState.RunOkCount
+        $failCount = [int]$global:EngineState.RunFailCount
 
         if ($global:EngineState.CancelRequested) {
             Set-UIBusyState -downloading $false -status "Download cancelled."
-        } else {
-            Set-UIBusyState -downloading $false -status "All downloads completed!"
-            Show-WindowsNotification -title "Media Downloader" -message "All downloads in the queue have been completed successfully!" -folderPath $destDir
+        } elseif ($failCount -eq 0) {
+            Set-UIBusyState -downloading $false -status "All downloads completed! ($okCount)"
+            Show-WindowsNotification -title "Media Downloader" -message "All $okCount download(s) completed successfully." -folderPath $destDir
             [System.Windows.MessageBox]::Show("All downloads in the queue have been completed!`n`nSaved to:`n$destDir", "Completed!", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
+        } else {
+            Set-UIBusyState -downloading $false -status "Finished: $okCount OK, $failCount failed"
+            Show-WindowsNotification -title "Media Downloader" -message "$okCount download(s) completed, $failCount failed." -folderPath $destDir
+            [System.Windows.MessageBox]::Show("$okCount download(s) completed, $failCount failed.`n`nHover over a failed entry to see the error message.`nClick 'Download All' again to retry the failed ones.`n`nSaved to:`n$destDir", "Finished with errors", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
         }
     }
 })
@@ -1810,9 +2276,10 @@ try {
 
 $clipTimer = New-Object System.Windows.Threading.DispatcherTimer
 $clipTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+$global:AutoClipEnabled = [bool]$savedCfg.AutoClipboard
 $clipTimer.add_Tick({
-    $cfg = Load-SavedSettings
-    if ($cfg.AutoClipboard) {
+    # Uses a cached flag instead of re-reading settings.json from disk every 500 ms
+    if ($global:AutoClipEnabled) {
         try {
             $curSeq = [Win32.Win32Console]::GetClipboardSequenceNumber()
             if ($curSeq -ne $global:LastClipboardSeq) {
@@ -1875,6 +2342,16 @@ $BtnClearAll.Add_Click({
         [System.Windows.MessageBox]::Show("Downloads are currently running. Please cancel them first.", "Notice", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
         return
     }
+
+    $global:EngineState.PlaylistCancel = $true
+    if ($global:EngineState.PlaylistProcessId -gt 0) {
+        try { Stop-Process -Id $global:EngineState.PlaylistProcessId -Force -ErrorAction SilentlyContinue } catch {}
+        $global:EngineState.PlaylistProcessId = 0
+    }
+    $global:EngineState.PlaylistImporting = $false
+    $BtnCancel.IsEnabled = $false
+    $pDump = $null
+    while ($global:EngineState.PlaylistQueue.TryDequeue([ref]$pDump)) {}
 
     $QueueContainer.Children.Clear()
     $global:ItemsList.Clear()
@@ -2252,10 +2729,24 @@ function Show-ModernUpdatePopup($remoteMeta, $currentVersion, $scriptUrl) {
 function Check-Updates([bool]$silentIfCurrent = $false) {
     $TxtFooter.Text = "Checking for updates..."
 
-    # 1. Update yt-dlp & FFmpeg Tools in background
+    # 1. Tools: install missing ones, otherwise let yt-dlp update itself (-U replaces the exe
+    #    safely). Previously yt-dlp.exe was re-downloaded on EVERY start and overwritten in
+    #    place, which could break downloads/metadata lookups started during the first seconds.
+    #    On automatic (silent) checks this runs at most once per day.
     $setupScript = Join-Path $ScriptDir "Setup-Dependencies.ps1"
-    if (Test-Path $setupScript) {
-        Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$setupScript`" -ForceUpdate" -WindowStyle Hidden
+    $stampFile   = Join-Path $ScriptDir "last-tool-update.log"
+    $toolsMissing = -not (Test-Path $YtDlpExe) -or -not (Test-Path $FfmpegExe)
+    $dueForUpdate = $true
+    if ($silentIfCurrent -and (Test-Path $stampFile)) {
+        $dueForUpdate = ((Get-Date) - (Get-Item $stampFile).LastWriteTime).TotalHours -ge 24
+    }
+    if ($toolsMissing -and (Test-Path $setupScript)) {
+        Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$setupScript`"" -WindowStyle Hidden
+    } elseif ($dueForUpdate -and -not $global:EngineState.IsDownloading -and (Test-Path $YtDlpExe)) {
+        try {
+            Start-Process -FilePath $YtDlpExe -ArgumentList "-U" -WindowStyle Hidden
+            Set-Content -Path $stampFile -Value (Get-Date -Format "yyyy-MM-dd HH:mm:ss") -Encoding ASCII
+        } catch {}
     }
 
     # 2. Check GitHub for Media Downloader App Update
@@ -2264,12 +2755,18 @@ function Check-Updates([bool]$silentIfCurrent = $false) {
     $scriptUrl     = "https://raw.githubusercontent.com/$GitHubRepo/main/core/MediaDownloader.ps1?cb=$cacheBust"
 
     try {
-        $wc = New-Object System.Net.WebClient
-        $wc.Headers.Add("User-Agent", "MediaDownloader-Updater")
-        $wc.Headers.Add("Cache-Control", "no-cache, no-store, must-revalidate")
-        $wc.Headers.Add("Pragma", "no-cache")
-        $jsonStr = $wc.DownloadString($updateJsonUrl)
-        $wc.Dispose()
+        # HttpWebRequest with a short timeout: this runs on the UI thread, and WebClient
+        # would freeze the window for up to ~100 s when offline.
+        $req = [System.Net.HttpWebRequest]::Create($updateJsonUrl)
+        $req.UserAgent = "MediaDownloader-Updater"
+        $req.Timeout = 6000
+        $req.ReadWriteTimeout = 6000
+        $req.Headers.Add("Cache-Control", "no-cache")
+        $resp = $req.GetResponse()
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $jsonStr = $reader.ReadToEnd()
+        $reader.Dispose()
+        $resp.Dispose()
 
         $remoteMeta = $jsonStr | ConvertFrom-Json
         $remoteVer = [version]$remoteMeta.version
@@ -2288,7 +2785,7 @@ function Check-Updates([bool]$silentIfCurrent = $false) {
             if ($errText -match "404") {
                 $errText = "Repository is currently Private or version.json is not yet published.`n`nTo allow your friends and the app to check for updates, set your repository visibility to 'Public' on GitHub (Settings -> Change visibility)."
             }
-            Show-ModernInfoDialog -title "Update Status" -message "yt-dlp and FFmpeg are being updated in the background.`n`nGitHub check note:`n$errText" -statusType "info"
+            Show-ModernInfoDialog -title "Update Status" -message "yt-dlp is being updated in the background.`n`nGitHub check note:`n$errText" -statusType "info"
         }
     }
 
@@ -2303,6 +2800,18 @@ $BtnUpdateCheck.Add_Click({
 
 # Cancel
 $BtnCancel.Add_Click({
+    if ($global:EngineState.PlaylistImporting) {
+        $global:EngineState.PlaylistCancel = $true
+        if ($global:EngineState.PlaylistProcessId -gt 0) {
+            try {
+                Stop-Process -Id $global:EngineState.PlaylistProcessId -Force -ErrorAction SilentlyContinue
+            } catch {}
+            $global:EngineState.PlaylistProcessId = 0
+        }
+        $global:EngineState.PlaylistImporting = $false
+        $TxtOverallStatus.Text = "Playlist import cancelled."
+        if (-not $global:EngineState.IsDownloading) { $BtnCancel.IsEnabled = $false }
+    }
     if ($global:EngineState.IsDownloading) {
         $global:EngineState.CancelRequested = $true
         $procId = $global:EngineState.CurrentProcessId
@@ -2318,13 +2827,21 @@ $BtnCancel.Add_Click({
 # DOWNLOAD QUEUE ENGINE (Runs in pure isolated background Runspace)
 # ------------------------------------------------------------------------------
 $BtnStartDownload.Add_Click({
-    if ($global:ItemsList.Count -eq 0) {
-        $raw = $TxtUrls.Text.Trim()
-        if ($raw) {
-            $lines = $raw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 }
-            foreach ($line in $lines) { Add-UrlToQueue $line }
-            $TxtUrls.Text = ""
-        }
+    if ($global:EngineState.PlaylistImporting) {
+        [System.Windows.MessageBox]::Show("Playlist is currently being imported. Please wait a moment until all videos are loaded into the queue.", "Import in Progress", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
+        return
+    }
+    # Links still sitting in the input box are added to the queue first
+    $raw = $TxtUrls.Text.Trim()
+    if ($raw) {
+        $lines = $raw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 }
+        foreach ($line in $lines) { Add-UrlToQueue $line }
+        $TxtUrls.Text = ""
+    }
+
+    if ($global:EngineState.PlaylistImporting) {
+        [System.Windows.MessageBox]::Show("The playlist is being imported now. Click 'Download All' again once all videos are in the queue.", "Import in Progress", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
+        return
     }
 
     if ($global:ItemsList.Count -eq 0) {
@@ -2359,8 +2876,11 @@ $BtnStartDownload.Add_Click({
     $embedSubs        = [bool]$ChkEmbedSubs.IsChecked
 
     # Snap snapshot of current items list for the worker with UI inputs
+    # Items that were already downloaded successfully are skipped (previously every click on
+    # "Download All" downloaded the whole list again, including finished entries).
     $snapshotItems = [System.Collections.Generic.List[PSObject]]::new()
     foreach ($it in $global:ItemsList) {
+        if ($it.Status -eq "Done") { continue }
         $trimStart = $it.TrimStart
         $trimEnd   = $it.TrimEnd
 
@@ -2375,21 +2895,45 @@ $BtnStartDownload.Add_Click({
             Id           = $it.Id
             Url          = $it.Url
             Title        = $it.Title
-            Artist       = $it.Artist
+            Artist       = if ($it.CustomArtist) { $it.Artist } else { "" }
             IsTrimmed    = $isTrimmed
             TrimStart    = if ($trimStart) { $trimStart } else { "00:00:00" }
             TrimEnd      = if ($trimEnd) { $trimEnd } else { "inf" }
             SponsorBlock = [bool]$it.SponsorBlock
             CustomTitle  = [bool]$it.CustomTitle
         })
+
+        # Reset the card of a previously failed item that is retried now
+        if ($it.Status -eq "Failed" -and $global:ItemUIMap.ContainsKey($it.Id)) {
+            $rUi = $global:ItemUIMap[$it.Id]
+            $rUi.TxtStatus.Text    = "In Queue..."
+            $rUi.TxtStatus.ToolTip = $null
+            $rUi.ProgressBar.Value = 0
+            $rUi.TxtPercent.Text   = "0 %"
+            $rUi.TxtBadge.Text     = "Waiting"
+            $rUi.PillBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#313244")
+            $rUi.TxtBadge.Foreground  = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#BAC2DE")
+            $it.Status = "In Queue"
+        }
+    }
+
+    if ($snapshotItems.Count -eq 0) {
+        [System.Windows.MessageBox]::Show("All videos in the queue have already been downloaded.`n`nAdd new links or clear the list.", "Nothing to do", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
+        return
     }
 
     Set-UIBusyState -downloading $true -status "Starting download queue..."
     $global:EngineState.CancelRequested = $false
     $global:EngineState.Finished        = $false
     $global:EngineState.ResultDir       = $downloadDir
-    $global:EngineState.CompletedItems.Clear()
-    $global:EngineState.FailedItems.Clear()
+    $global:EngineState.RunOkCount      = 0
+    $global:EngineState.RunFailCount    = 0
+    $global:EngineState.CompletedItems  = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $global:EngineState.FailedItems     = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $global:EngineState.SkipIds.Clear()
+    $global:EngineState.ItemErrors.Clear()
+    $global:RunItemIds       = @($snapshotItems | ForEach-Object { [string]$_.Id })
+    $global:RunStatusCacheId = $null
 
     $taskConfig = [PSCustomObject]@{
         Items            = $snapshotItems
@@ -2402,6 +2946,7 @@ $BtnStartDownload.Add_Click({
         EmbedSubs        = $embedSubs
         BinDir           = $BinDir
         YtDlpExe         = $YtDlpExe
+        JsRuntime        = ($global:JsRuntimeArg = Get-JsRuntimeArg)
     }
 
     $runspace = [runspacefactory]::CreateRunspace()
@@ -2416,31 +2961,68 @@ $BtnStartDownload.Add_Click({
     $queueWorkerScript = {
         param($cfg, $state)
 
-        $itemsList = $cfg.Items
-        $total = $itemsList.Count
-        $idx = 0
+        # Quotes one argument for the Windows command line (CommandLineToArgvW rules).
+        # The old code produced broken arguments for paths ending in a backslash (e.g. "D:\").
+        function Quote-Arg([string]$a) {
+            if ($a -eq "") { return '""' }
+            if ($a -notmatch '[\s"]') { return $a }
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append('"')
+            $bs = 0
+            foreach ($ch in $a.ToCharArray()) {
+                if ($ch -eq [char]'\') { $bs++; continue }
+                if ($ch -eq [char]'"') {
+                    [void]$sb.Append('\' * ($bs * 2 + 1)); [void]$sb.Append('"'); $bs = 0; continue
+                }
+                if ($bs -gt 0) { [void]$sb.Append('\' * $bs); $bs = 0 }
+                [void]$sb.Append($ch)
+            }
+            [void]$sb.Append('\' * ($bs * 2))
+            [void]$sb.Append('"')
+            return $sb.ToString()
+        }
 
-        foreach ($item in $itemsList) {
+        # Literal value for --parse-metadata (see ConvertTo-YtdlpLiteral in the main script)
+        function To-YtdlpLiteral([string]$text) {
+            $t = $text -replace '[\r\n]+', ' '
+            $t = $t.Replace('%', '%%').Replace(':', '\:')
+            return $t + '%(__md_none|)s'
+        }
+
+        foreach ($item in $cfg.Items) {
             if ($state.CancelRequested) { break }
+            if ($state.SkipIds.ContainsKey($item.Id)) { continue }
 
-            $idx++
             $state.ActiveItemId     = $item.Id
             $state.CurrentItemPct   = 0
             $state.CurrentItemSpeed = ""
             $state.CurrentItemEta   = ""
+            $state.CurrentItemPhase = ""
+
+            # yt-dlp writes the final file path here (reliable, also for umlauts / special chars)
+            $pathFile = Join-Path ([System.IO.Path]::GetTempPath()) ("md_path_" + [guid]::NewGuid().ToString("N") + ".txt")
 
             $argsList = [System.Collections.Generic.List[string]]::new()
+            if ($cfg.JsRuntime) {
+                $argsList.Add("--js-runtimes")
+                $argsList.Add($cfg.JsRuntime)
+            }
             $argsList.Add("--ffmpeg-location")
             $argsList.Add($cfg.BinDir)
             $argsList.Add("-P")
             $argsList.Add($cfg.DownloadDir)
+            $argsList.Add("-o")
+            $argsList.Add("%(title)s.%(ext)s")
 
+            # Custom title / artist are injected as metadata. The title then also becomes the file
+            # name and is sanitized by --windows-filenames (a raw "-o <title>" broke on / : ? * etc.)
             if ($item.CustomTitle -and $item.Title) {
-                $argsList.Add("-o")
-                $argsList.Add("$($item.Title).%(ext)s")
-            } else {
-                $argsList.Add("-o")
-                $argsList.Add("%(title)s.%(ext)s")
+                $argsList.Add("--parse-metadata")
+                $argsList.Add((To-YtdlpLiteral $item.Title) + ":%(title)s")
+            }
+            if ($item.Artist) {
+                $argsList.Add("--parse-metadata")
+                $argsList.Add((To-YtdlpLiteral $item.Artist) + ":%(artist)s")
             }
 
             if ($cfg.SpeedLimit) {
@@ -2468,76 +3050,48 @@ $BtnStartDownload.Add_Click({
             }
 
             if ($cfg.EmbedMeta) {
-                $argsList.Add("--add-metadata")
+                $argsList.Add("--embed-metadata")
             }
 
-            if ($item.Artist) {
-                $argsList.Add("--parse-metadata")
-                $argsList.Add("$($item.Artist):%(artist)s")
-                $argsList.Add("--parse-metadata")
-                $argsList.Add("$($item.Artist):%(uploader)s")
-            }
+            $subArgs = @("--write-subs", "--write-auto-subs", "--sub-langs", "de,en", "--embed-subs")
 
             switch ($cfg.SelectedTag) {
                 "mp3_best" {
-                    $argsList.Add("-x")
-                    $argsList.Add("--audio-format")
-                    $argsList.Add("mp3")
-                    $argsList.Add("--audio-quality")
-                    $argsList.Add("0")
+                    $argsList.AddRange([string[]]@("-x", "--audio-format", "mp3", "--audio-quality", "0"))
                     if ($cfg.EmbedThumb) { $argsList.Add("--embed-thumbnail") }
                 }
                 "m4a_best" {
-                    $argsList.Add("-x")
-                    $argsList.Add("--audio-format")
-                    $argsList.Add("m4a")
-                    $argsList.Add("--audio-quality")
-                    $argsList.Add("0")
+                    $argsList.AddRange([string[]]@("-x", "--audio-format", "m4a", "--audio-quality", "0"))
                     if ($cfg.EmbedThumb) { $argsList.Add("--embed-thumbnail") }
                 }
                 "wav_best" {
-                    $argsList.Add("-x")
-                    $argsList.Add("--audio-format")
-                    $argsList.Add("wav")
+                    $argsList.AddRange([string[]]@("-x", "--audio-format", "wav"))
                 }
                 "flac_best" {
-                    $argsList.Add("-x")
-                    $argsList.Add("--audio-format")
-                    $argsList.Add("flac")
+                    $argsList.AddRange([string[]]@("-x", "--audio-format", "flac"))
                     if ($cfg.EmbedThumb) { $argsList.Add("--embed-thumbnail") }
                 }
                 "mp4_best" {
                     $argsList.Add("-f")
                     $argsList.Add("bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best")
-                    $argsList.Add("--merge-output-format")
-                    $argsList.Add("mp4")
+                    $argsList.AddRange([string[]]@("--merge-output-format", "mp4"))
                     if ($cfg.EmbedThumb) { $argsList.Add("--embed-thumbnail") }
-                    if ($cfg.EmbedSubs) {
-                        $argsList.Add("--write-auto-subs")
-                        $argsList.Add("--embed-subs")
-                    }
+                    if ($cfg.EmbedSubs) { $argsList.AddRange([string[]]$subArgs) }
                 }
                 "mp4_1080p" {
+                    # H.264 (avc1) first: plays on every device/player; VP9/AV1 only as fallback
                     $argsList.Add("-f")
-                    $argsList.Add("bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
-                    $argsList.Add("--merge-output-format")
-                    $argsList.Add("mp4")
+                    $argsList.Add("bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
+                    $argsList.AddRange([string[]]@("--merge-output-format", "mp4"))
                     if ($cfg.EmbedThumb) { $argsList.Add("--embed-thumbnail") }
-                    if ($cfg.EmbedSubs) {
-                        $argsList.Add("--write-auto-subs")
-                        $argsList.Add("--embed-subs")
-                    }
+                    if ($cfg.EmbedSubs) { $argsList.AddRange([string[]]$subArgs) }
                 }
                 "mp4_720p" {
                     $argsList.Add("-f")
-                    $argsList.Add("bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best")
-                    $argsList.Add("--merge-output-format")
-                    $argsList.Add("mp4")
+                    $argsList.Add("bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best")
+                    $argsList.AddRange([string[]]@("--merge-output-format", "mp4"))
                     if ($cfg.EmbedThumb) { $argsList.Add("--embed-thumbnail") }
-                    if ($cfg.EmbedSubs) {
-                        $argsList.Add("--write-auto-subs")
-                        $argsList.Add("--embed-subs")
-                    }
+                    if ($cfg.EmbedSubs) { $argsList.AddRange([string[]]$subArgs) }
                 }
             }
 
@@ -2547,73 +3101,89 @@ $BtnStartDownload.Add_Click({
             $argsList.Add("--progress")
             $argsList.Add("--progress-template")
             $argsList.Add("download:[PROGRESS] %(progress._percent_str)s of %(progress._total_bytes_str)s at %(progress._speed_str)s (ETA %(progress._eta_str)s)")
+            $argsList.Add("--print-to-file")
+            $argsList.Add("after_move:filepath")
+            $argsList.Add($pathFile)
+            $argsList.Add("--")
             $argsList.Add($item.Url)
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $cfg.YtDlpExe
-            $psi.Arguments = ($argsList | ForEach-Object {
-                if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-            }) -join " "
+            $psi.Arguments = ($argsList | ForEach-Object { Quote-Arg $_ }) -join " "
             $psi.UseShellExecute = $false
             $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $false
+            $psi.RedirectStandardError  = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
+            $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
             $psi.CreateNoWindow = $true
 
             try {
                 $proc = [System.Diagnostics.Process]::Start($psi)
                 $state.CurrentProcessId = $proc.Id
+                # Read stderr asynchronously (error messages); reading it synchronously or not
+                # at all could deadlock when the pipe buffer fills up.
+                $errTask = $proc.StandardError.ReadToEndAsync()
 
                 while (-not $proc.StandardOutput.EndOfStream) {
                     $line = $proc.StandardOutput.ReadLine()
-                    if ($line) {
-                        if ($line -match "\[PROGRESS\]\s+([\d\.]+)%") {
-                            $state.CurrentItemPct = [double]$matches[1]
-                            if ($line -match "at\s+([^\s]+)") { $state.CurrentItemSpeed = $matches[1] }
-                            if ($line -match "\(ETA\s+([^\)]+)\)") { $state.CurrentItemEta = $matches[1] }
+                    if (-not $line) { continue }
+                    if ($line -match "\[PROGRESS\]\s+([\d\.]+)%") {
+                        $state.CurrentItemPct   = [double]$matches[1]
+                        $state.CurrentItemPhase = ""
+                        if ($line -match "at\s+([^\s]+)") { $state.CurrentItemSpeed = $matches[1] }
+                        if ($line -match "\(ETA\s+([^\)]+)\)") { $state.CurrentItemEta = $matches[1] }
+                    } elseif ($line -match '^\[(Merger|ExtractAudio|EmbedThumbnail|Metadata|EmbedSubtitle|SponsorBlock|ModifyChapters|VideoConvertor|FixupM3u8|FixupM4a)\]') {
+                        $state.CurrentItemPhase = $matches[1]
+                    }
+                    # Fallback path detection (the primary source is the --print-to-file output)
+                    if ($line -match '\[(?:Merger|ExtractAudio|download)\]\s+(?:Merging formats into |Destination: )?"?([^"]+\.(?:mp3|mp4|m4a|wav|flac|webm|mkv|opus|ogg))"?') {
+                        $foundPath = $matches[1].Trim('"')
+                        if (-not [System.IO.Path]::IsPathRooted($foundPath)) {
+                            $foundPath = [System.IO.Path]::Combine($cfg.DownloadDir, $foundPath)
                         }
-                        if ($line -match '\[(?:Merger|ExtractAudio|download)\]\s+(?:Merging formats into |Destination: )?"?([^"]+\.(?:mp3|mp4|m4a|wav|flac|webm|mkv))"?') {
-                            $foundPath = $matches[1].Trim('"')
-                            if (-not [System.IO.Path]::IsPathRooted($foundPath)) {
-                                $foundPath = [System.IO.Path]::Combine($cfg.DownloadDir, $foundPath)
-                            }
-                            $state.ResultFileMap[$item.Id] = $foundPath
-                        }
+                        $state.ResultFileMap[$item.Id] = $foundPath
                     }
                 }
 
                 $proc.WaitForExit()
                 $exitCode = $proc.ExitCode
                 $state.CurrentProcessId = 0
+                $errText = ""
+                try { $errText = $errTask.Result } catch {}
+
+                if (Test-Path $pathFile) {
+                    try {
+                        $printed = [System.IO.File]::ReadAllLines($pathFile, [System.Text.Encoding]::UTF8) | Where-Object { $_.Trim() } | Select-Object -Last 1
+                        if ($printed -and (Test-Path -LiteralPath $printed.Trim())) {
+                            $state.ResultFileMap[$item.Id] = $printed.Trim()
+                        }
+                    } catch {}
+                    Remove-Item -LiteralPath $pathFile -Force -ErrorAction SilentlyContinue
+                }
 
                 if ($exitCode -eq 0) {
-                    # Untrimmed file cleanup: If this item was trimmed, ensure only the trimmed output remains in download dir
-                    if ($item.IsTrimmed -and $state.ResultFileMap.ContainsKey($item.Id)) {
-                        try {
-                            $trimmedFile = $state.ResultFileMap[$item.Id]
-                            if ($trimmedFile -and (Test-Path $trimmedFile)) {
-                                $trimmedFileInfo = Get-Item $trimmedFile
-                                $baseName = [System.IO.Path]::GetFileNameWithoutExtension($trimmedFile)
-                                $dirName  = [System.IO.Path]::GetDirectoryName($trimmedFile)
-
-                                $allMatching = Get-ChildItem -Path $dirName -File | Where-Object {
-                                    $_.FullName -ne $trimmedFile -and
-                                    ($_.BaseName -eq $baseName -or $_.BaseName -eq $item.Title -or $_.Name -like "$baseName.*" -or $_.Name -like "$($item.Title).*")
-                                }
-                                foreach ($oldFile in $allMatching) {
-                                    if ($oldFile.Length -gt $trimmedFileInfo.Length -or $oldFile.LastWriteTime -lt $trimmedFileInfo.LastWriteTime) {
-                                        Remove-Item -Path $oldFile.FullName -Force -ErrorAction SilentlyContinue
-                                    }
-                                }
-                            }
-                        } catch {}
-                    }
-                    $state.CompletedItems.Add($item.Id)
+                    $state.RunOkCount++
+                    $state.CompletedItems.Enqueue($item.Id)
                 } else {
-                    $state.FailedItems.Add($item.Id)
+                    # Last "ERROR:" line from yt-dlp, shortened for the queue card
+                    $errLine = ($errText -split "`r?`n" | Where-Object { $_ -match '^ERROR:' } | Select-Object -Last 1)
+                    if ($errLine) {
+                        $errLine = $errLine -replace '^ERROR:\s*', '' -replace '^\[[^\]]+\]\s*[\w-]+:\s*', ''
+                    } elseif ($state.CancelRequested) {
+                        $errLine = "Cancelled"
+                    } else {
+                        $errLine = "Failed (yt-dlp exit code $exitCode)"
+                    }
+                    $state.ItemErrors[$item.Id] = $errLine
+                    $state.RunFailCount++
+                    $state.FailedItems.Enqueue($item.Id)
                 }
                 $proc.Dispose()
             } catch {
-                $state.FailedItems.Add($item.Id)
+                $state.ItemErrors[$item.Id] = "Could not start yt-dlp: $($_.Exception.Message)"
+                $state.RunFailCount++
+                $state.FailedItems.Enqueue($item.Id)
             }
         }
 
@@ -2639,4 +3209,16 @@ $startupTimer.Start()
 # ------------------------------------------------------------------------------
 # INITIAL STARTUP
 # ------------------------------------------------------------------------------
+$window.Add_Closing({
+    $global:EngineState.CancelRequested = $true
+    if ($global:EngineState.CurrentProcessId -gt 0) {
+        try { Stop-Process -Id $global:EngineState.CurrentProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    if ($global:EngineState.PlaylistProcessId -gt 0) {
+        try { Stop-Process -Id $global:EngineState.PlaylistProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    $global:EngineState.PlaylistCancel = $true
+    try { $mainTimer.Stop(); $clipTimer.Stop() } catch {}
+})
+
 $window.ShowDialog() | Out-Null
