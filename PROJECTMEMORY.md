@@ -6,7 +6,7 @@
 - Getestet: Syntax-Parse beider Skripte, echter Download-Test der neuen Worker-Engine (MP3 mit eigenem Titel/Künstler inkl. Umlauten, getrimmtes MP4, Fehlerfall), GUI-Smoke-Test per UI-Automation (Links hinzufügen, Metadaten laden).
 - **Nicht** getestet: Playlist-Import in der GUI, Toast-Benachrichtigung, Auto-Update-Popup, deno-Download im Setup.
 - User hat getestet: Download funktioniert. Danach (2026-12-20) ergänzt: Version auf **1.1.1** gehoben (`$AppVersion` + `version.json` mit Changelog), animierte Punkte im Karten-Status (Phasen-Namen wie „Merging video + audio…“, „Writing tags…“), Statuszeile + Footer zeigen „Downloading 2 of 5…“ bzw. „2/5 • Titel“ statt hängendem „Starting download queue...“.
-- Committet als `cdbe15c` (Release v1.1.1), noch **nicht gepusht**. Achtung: Push von `version.json` löst bei allen Nutzern das Update-Popup aus.
+- v1.1.1 committet (`cdbe15c`) und am 2026-12-20 auf GitHub `main` gepusht – Nutzer bekommen das Update-Popup. Hinweis: Jeder Push von `version.json` mit höherer Version löst bei allen Nutzern das Update-Popup aus.
 
 ## Behobene Fehler (2026-12-20)
 - yt-dlp wurde bei JEDEM Start neu heruntergeladen und direkt überschrieben → jetzt `yt-dlp -U` max. 1x/Tag (Stempel `core/last-tool-update.log`); Setup lädt in Temp-Datei und ersetzt erst danach.
